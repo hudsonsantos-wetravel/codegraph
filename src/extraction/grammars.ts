@@ -10,7 +10,10 @@ import * as path from 'path';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { Language } from '../types';
 
-export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'liquid' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
+/** Use this mapping to lazily load tree-sitter grammars from the
+   `tree-sitter-wasms` package. File-level-only languages like `sql` and `yaml`
+   are excluded via `GrammarLanguage` and do not appear here. */
+export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'liquid' | 'yaml' | 'sql' | 'twig' | 'xml' | 'properties' | 'unknown'>;
 
 /**
  * WASM filename map — maps each language to its .wasm grammar file
@@ -104,10 +107,12 @@ export const EXTENSION_MAP: Record<string, Language> = {
   // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
   // shape and emits SQL-statement nodes (other XML returns empty).
   '.xml': 'xml',
-  // Spring config: `application.properties` / `application-*.properties`. Same
-  // shape as the `.yml` variants — the YAML/properties extractor emits one node
-  // per leaf key, and the Spring resolver links `@Value("${k}")` references.
-  '.properties': 'properties',
+   // Spring config: `application.properties` / `application-*.properties`. Same
+   // shape as the `.yml` variants — the YAML/properties extractor emits one node
+   // per leaf key, and the Spring resolver links `@Value("${k}")` references.
+   '.properties': 'properties',
+   // SQL: file-level tracking only; dbt framework resolver extracts the symbol graph (ref/source/macros).
+   '.sql': 'sql',
 };
 
 /**
@@ -306,7 +311,7 @@ export function isGrammarLoaded(language: Language): boolean {
  * indexed rather than skipped, so it must stay in sync with that branch.
  */
 export function isFileLevelOnlyLanguage(language: Language): boolean {
-  return language === 'yaml' || language === 'twig' || language === 'properties';
+  return language === 'yaml' || language === 'twig' || language === 'properties' || language === 'sql';
 }
 
 /**
@@ -388,7 +393,8 @@ export function getLanguageDisplayName(language: Language): string {
     twig: 'Twig',
     xml: 'XML',
     properties: 'Java properties',
+    sql: 'SQL',
     unknown: 'Unknown',
-  };
+   };
   return names[language] || language;
 }

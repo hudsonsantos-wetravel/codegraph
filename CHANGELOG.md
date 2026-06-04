@@ -11,6 +11,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- dbt projects are now indexed: models, sources, macros, seeds, singular tests, generic tests, and exposures appear as graph nodes, and `{{ ref() }}` / `{{ source() }}` calls resolve to their targets — use `codegraph_explore` to trace data lineage across a dbt project without reading SQL files.
+- dbt source blocks (`- name: my_source` in `sources.yml`) now appear as their own graph nodes, so searching `fivetran_mysql_wt_booking` returns the full source block rather than a flat list of table names. Source nodes span their complete line range so `codegraph_explore` returns the entire block in one call. Table nodes are namespaced as `source.table` (e.g. `fivetran_mysql_wt_booking.participants`) so tables with the same name across different sources no longer collide. Tables that have dbt tests (including Elementary anomaly detection tests) now carry those test names as annotations on the node, enabling "which tables in this source are missing Elementary tests?" queries.
+
 - `codegraph status --json` now also reports the running CLI `version`, the index directory (`indexPath`), and a `lastIndexed` timestamp (ISO-8601, or null when nothing's indexed yet), so CI and scripts can pin the CLI version and check index freshness from a single command. A matching `CodeGraph.getLastIndexedAt()` library method exposes the same freshness check without shelling out. Thanks @12122J and @eddieran. (#329)
 
 ### Fixes

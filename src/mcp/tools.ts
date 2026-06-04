@@ -389,7 +389,12 @@ export const tools: ToolDefinition[] = [
         kind: {
           type: 'string',
           description: 'Filter by node kind',
-          enum: ['function', 'method', 'class', 'interface', 'type', 'variable', 'route', 'component'],
+          enum: [
+            'function', 'method', 'class', 'interface', 'struct', 'trait', 'protocol',
+            'component', 'route', 'namespace', 'module', 'enum', 'enum_member',
+            'type_alias', 'variable', 'constant', 'property', 'field',
+            'export', 'import', 'parameter', 'file',
+          ],
         },
         limit: {
           type: 'number',
@@ -1636,7 +1641,7 @@ export class ToolHandler {
     const namedSeedIds = new Set<string>();
     {
       const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte)$/i;
-      const CALLABLE = new Set(['method', 'function', 'component', 'constructor']);
+      const CALLABLE = new Set(['method', 'function', 'component', 'constructor', 'namespace', 'module']);
       const isTestPath = (p: string) => /(^|\/)(tests?|specs?|__tests__|testdata|mocks?|fixtures?)\//i.test(p) || /\.(test|spec)\.[a-z]+$/i.test(p);
       const bodyLines = (n: Node) => Math.max(0, (n.endLine ?? n.startLine) - n.startLine);
       const tokens = [...new Set(
@@ -2228,6 +2233,11 @@ export class ToolHandler {
       // Alamofire is the canonical case: the `Session` class spans ~1,400
       // lines). We want the granular symbols inside, not the envelope.
       const ENVELOPE_KINDS = new Set(['file', 'module', 'class', 'struct', 'interface', 'enum', 'namespace', 'protocol', 'trait', 'component']);
+      // In YAML files (dbt sources.yml, etc.) a namespace/module node IS the block
+      // we want to render in full — suppressing it on the 50% threshold would drop
+      // the source block and leave bare-table entries in separate one-line clusters
+      // with gaps between them. Skip the envelope filter for yaml-language nodes.
+      const isYamlEnvelope = (n: Node) => n.language === 'yaml' && ENVELOPE_KINDS.has(n.kind);
       // Cluster from this file's gathered nodes PLUS any callable the agent NAMED that
       // lives here. Explore's relevance gather can miss a named method def in a huge
       // non-sibling file — Django's query.py is 3,040 lines and `_fetch_all` (L2237)
@@ -2244,7 +2254,9 @@ export class ToolHandler {
       }
       const ranges: Array<{ start: number; end: number; name: string; kind: string; importance: number }> = [...rangeNodes.values()]
         // Drop whole-file envelope nodes (containers covering >50% of the file).
-        .filter(n => !(ENVELOPE_KINDS.has(n.kind) && (n.endLine - n.startLine + 1) > fileLines.length * 0.5))
+        // Exception: yaml-language nodes (dbt source blocks) should always use
+        // their full range — their entire block is the answer, not just the header.
+        .filter(n => isYamlEnvelope(n) || !(ENVELOPE_KINDS.has(n.kind) && (n.endLine - n.startLine + 1) > fileLines.length * 0.5))
         .map(n => {
           let importance = 1;
           if (entryNodeIds.has(n.id)) importance = 10;
@@ -3151,6 +3163,7 @@ export class ToolHandler {
       lines.push(`### ${node.name} (${node.kind})`);
       lines.push(`${node.filePath}${location}`);
       if (node.signature) lines.push(`\`${node.signature}\``);
+      if (node.decorators && node.decorators.length > 0) lines.push(`Tests: ${node.decorators.join(', ')}`);
       lines.push('');
     }
 
@@ -3229,6 +3242,10 @@ export class ToolHandler {
 
     if (node.signature) {
       lines.push(`**Signature:** \`${node.signature}\``);
+    }
+
+    if (node.decorators && node.decorators.length > 0) {
+      lines.push(`**Tests:** ${node.decorators.join(', ')}`);
     }
 
     // Only include docstring if it's short and useful

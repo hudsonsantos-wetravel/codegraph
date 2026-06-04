@@ -31,6 +31,65 @@ npx vitest run __tests__/extraction.test.ts -t "TypeScript"
 
 Node engines: `>=18.0.0 <25.0.0`. There is a hard exit on Node 25.x (see `src/bin/node-version-check.ts`).
 
+### Installing the local build as the MCP server
+
+The installer (`codegraph install`) always writes `"command": "codegraph"` — it never self-references the current process path. To make Claude Code (or any agent) use the local dev build as its MCP server, use one of these two approaches:
+
+**Option A — `npm link` — does NOT work for this package**
+
+This package is a thin npm shim: `npm install -g @colbymchenry/codegraph` installs a downloader that then installs the real binary into `~/.codegraph/versions/`. `npm link` symlinks the shim, not the already-installed binary, so `which codegraph` still resolves to `~/.local/bin/codegraph` → `~/.codegraph/versions/vX.Y.Z/bin/codegraph` (the release build). Use Option B instead.
+
+**Option B — Manual MCP config edit (surgical, no global symlink)**
+
+Edit `~/.claude.json` (global install) or `.mcp.json` in the target project (local install) and replace the `codegraph` MCP entry with an explicit `node` invocation:
+
+```json
+{
+  "mcpServers": {
+    "codegraph": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/Users/hudson.santos/github/codegraph/dist/bin/codegraph.js",
+        "serve",
+        "--mcp"
+      ]
+    }
+  }
+}
+```
+
+Rebuild (`npm run build`) and restart the MCP server to pick up changes. Claude Code restarts the server automatically when you reload the window.
+
+**Node 25.x on this machine**
+
+The dev machine runs Node 25.9.0, which CodeGraph's version check blocks by default. Prefix any direct CLI invocation with `CODEGRAPH_ALLOW_UNSAFE_NODE=1`:
+
+```bash
+CODEGRAPH_ALLOW_UNSAFE_NODE=1 node dist/bin/codegraph.js index
+```
+
+For the MCP server launched by Claude Code, add `CODEGRAPH_ALLOW_UNSAFE_NODE` to the `env` block in the MCP config:
+
+```json
+{
+  "mcpServers": {
+    "codegraph": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/Users/hudson.santos/github/codegraph/dist/bin/codegraph.js",
+        "serve",
+        "--mcp"
+      ],
+      "env": {
+        "CODEGRAPH_ALLOW_UNSAFE_NODE": "1"
+      }
+    }
+  }
+}
+```
+
 ## Architecture
 
 ### Layered pipeline
@@ -52,22 +111,71 @@ The public API surface is `src/index.ts` — the `CodeGraph` class wires all the
 - `src/index.ts` — `CodeGraph` class: `init`/`open`/`close`, `indexAll`, `sync`, `searchNodes`, `getCallers`/`getCallees`, `getImpactRadius`, `buildContext`, `watch`/`unwatch`.
 - `src/db/` — `DatabaseConnection`, `QueryBuilder` (prepared statements), `schema.sql`. Backed by `better-sqlite3` (native) when available, transparently falls back to `node-sqlite3-wasm`. `codegraph status` surfaces which backend is live; wasm is the slow path.
 - `src/extraction/` — `ExtractionOrchestrator`, tree-sitter wrappers, per-language extractors under `languages/` (one file per language), plus standalone extractors for non-tree-sitter formats (`svelte-extractor.ts`, `vue-extractor.ts`, `liquid-extractor.ts`, `dfm-extractor.ts` for Delphi). `parse-worker.ts` runs heavy parsing off the main thread.
-- `src/resolution/` — `ReferenceResolver` orchestrates `import-resolver.ts` (with `path-aliases.ts` for tsconfig path aliases + cargo workspace member globs), `name-matcher.ts`, and `frameworks/` (Express, Laravel, Rails, FastAPI, Django, Flask, Spring, Gin, Axum, ASP.NET, Vapor, React Router, SvelteKit, Vue/Nuxt, Cargo workspaces). Frameworks emit `route` nodes and `references` edges.
+- `src/resolution/` — `ReferenceResolver` orchestrates `import-resolver.ts` (with `path-aliases.ts` for tsconfig path aliases + cargo workspace member globs), `name-matcher.ts`, and `frameworks/` (Express, Laravel, Rails, FastAPI, Django, Flask, Spring, Gin, Axum, ASP.NET, Vapor, React Router, SvelteKit, Vue/Nuxt, Cargo workspaces, **dbt**). Frameworks emit `route` nodes and `references` edges.
+- **dbt support** — `src/resolution/frameworks/dbt.ts` handles `.sql` and `.yml` files in dbt projects. Detection: presence of `dbt_project.yml` anywhere in the file tree (root or subdirectory — monorepo-safe). Node kinds: `namespace` = source block (`- name: my_source` in `sources.yml`, spans its full line range), `component` = model, `module` = source table or seed (qualifiedName is always `source.table` for disambiguation across files), `function` = macro, `constant` = generic test, `export` = exposure. Table nodes carry their dbt test names (including Elementary tests) in `decorators`. Edges: `references` for `{{ ref() }}` and `{{ source() }}` calls + source-block→table containment, `calls` for macro invocations. SQL is treated as file-level-only (no tree-sitter grammar — `isFileLevelOnlyLanguage` includes `sql`) so all SQL symbol extraction goes through the dbt framework extractor, not TreeSitterExtractor.
 - `src/graph/` — `GraphTraverser` (BFS/DFS, impact radius, path finding) and `GraphQueryManager` (high-level queries).
 - `src/context/` — `ContextBuilder` + formatter for markdown/JSON output.
 - `src/search/` — full-text query parser and helpers for FTS5.
 - `src/sync/` — `FileWatcher` (native FSEvents/inotify/RDCW) with debounce + filter, and git-hook helpers.
 - `src/mcp/` — MCP server (`MCPServer`, `tools.ts`, `transport.ts`). `server-instructions.ts` is what the server returns in the MCP `initialize` response — keep it in sync with the user-facing tool guidance.
+
+#### MCP tools internals — non-obvious gotchas (src/mcp/tools.ts)
+
+Four things that are hard to find by grep and cost time if you don't know them:
+
+1. **`codegraph_search` kind enum is hardcoded** — the `enum:` array in the `inputSchema` for `codegraph_search` is a static list, NOT derived from `NODE_KINDS`. Any new node kind (e.g. `namespace`) must be manually added to that array or the agent's MCP client will reject it as invalid. Search for `enum: ['function', 'method'` to find it.
+
+2. **`CALLABLE` set gates `namedSeedIds` in explore** — during `codegraph_explore`, named tokens from the query are resolved to symbol definitions and injected as high-priority seeds (`namedSeedIds`, importance 9). Only kinds in `const CALLABLE = new Set([...])` pass this filter. `namespace` and `module` are NOT callable by default; if you add a new structural kind and users find explore doesn't prioritise it when the query names it, add the kind to `CALLABLE`.
+
+3. **`ENVELOPE_KINDS` + 50% threshold can drop container nodes** — the explore range-building step drops nodes whose `kind` is in `ENVELOPE_KINDS` (file, module, class, namespace, …) AND whose line span covers >50% of the file. This prevents a 1400-line Swift class from creating a single giant cluster. But for YAML files (dbt sources.yml), a source block spanning 50%+ of a small file is exactly what should render. Fix pattern: `isYamlEnvelope(n)` predicate exempts `yaml`-language nodes from the drop. If you add other data-file languages (TOML, JSON schema, etc.) with container nodes, extend the same exemption.
+
+4. **`formatNodeDetails` renders only specific Node fields** — the `codegraph_node` output renders `signature`, `docstring`, and (after the dbt fix) `decorators`. Other Node fields (`visibility`, `isExported`, `typeParameters`, etc.) are silently ignored. If you add metadata to a node kind and it doesn't show up in tool output, `formatNodeDetails` (near the bottom of tools.ts) is where to add it. Also update `formatSearchResults` for the one-line search result format.
+
+#### Debugging MCP tool issues — fastest diagnostic sequence
+
+When a user reports "codegraph_search / codegraph_explore / codegraph_node returns wrong results", run these three checks IN ORDER before reading tools.ts. Each one eliminates a whole class of causes in seconds:
+
+1. **Is the data in the DB?**
+   ```bash
+   DB=$(find <project> -name "codegraph.db" | head -1)
+   sqlite3 "$DB" "SELECT kind, name, start_line, end_line, decorators FROM nodes WHERE name = '<query>' LIMIT 5;"
+   ```
+   If the node is missing, the bug is in the extractor (`dbt.ts`, a language extractor, etc.) — not in tools.ts. Stop here.
+
+2. **Does the search backend work?**
+   ```bash
+   cd <project> && codegraph query "<query>" --limit 10
+   ```
+   If the right node appears in CLI output, the search SQL is correct. The bug is in the MCP tool layer (tools.ts), not in `queries.ts`. This eliminates the entire FTS / LIKE / scoring path from investigation.
+
+3. **Is FTS in sync with the nodes table?**
+   ```bash
+   sqlite3 "$DB" "SELECT rowid, name FROM nodes_fts WHERE rowid = (SELECT rowid FROM nodes WHERE name = '<query>');"
+   # Then test the correct JOIN (rowid, not id):
+   sqlite3 "$DB" "SELECT nodes.name, nodes.kind FROM nodes_fts JOIN nodes ON nodes_fts.rowid = nodes.rowid WHERE nodes_fts MATCH '\"<query>\"*' AND nodes.kind = 'namespace' LIMIT 5;"
+   ```
+   Note: the production FTS query JOINs on `nodes_fts.id = nodes.id` (text column). If that fails but `rowid`-join works, there is an FTS content-table rowid mismatch — the FTS was not properly re-synced after a re-index.
+
+**After the new build is deployed: restart the MCP server.** In Claude Code, start a new conversation or use Settings → MCP → codegraph → Restart. Changes to `dist/` are NOT picked up until the MCP server process restarts.
+
 - `src/installer/` — see below.
 - `src/bin/codegraph.ts` — CLI (commander). Subcommands: `install`, `init`, `uninit`, `index`, `sync`, `status`, `query`, `files`, `context`, `affected`, `serve --mcp`.
 - `src/ui/` — terminal UI (shimmer progress, worker).
 
 ### NodeKind / EdgeKind
 
-Defined in `src/types.ts`. Both extractors and resolvers must use these exact strings.
+Defined in `src/types.ts`. Both extractors and resolvers must use these exact strings. **Do not read `src/types.ts` just to check available values — the full list is here.**
 
 - **NodeKind**: `file`, `module`, `class`, `struct`, `interface`, `trait`, `protocol`, `function`, `method`, `property`, `field`, `variable`, `constant`, `enum`, `enum_member`, `type_alias`, `namespace`, `parameter`, `import`, `export`, `route`, `component`.
 - **EdgeKind**: `contains`, `calls`, `imports`, `exports`, `extends`, `implements`, `references`, `type_of`, `returns`, `instantiates`, `overrides`, `decorates`.
+
+**Semantic guidance for less-obvious kinds** (use these when implementing new language/framework extractors):
+- `namespace` — a named container that groups other nodes without being a class or module (e.g. C++ namespace, dbt source block, SQL schema). Use when a node's primary role is grouping/scoping children.
+- `module` — a file-level or package-level unit, or a named data container (dbt source table, seed, Python module). Prefer over `namespace` when the node also carries data or is directly referenceable by user code.
+- `component` — a logical unit that runs or renders: React/Vue/Svelte component, dbt model. Distinct from `class` (which is OOP-typed).
+- `route` — an HTTP endpoint or URL pattern emitted by framework resolvers (Express, Rails, FastAPI, etc.).
+- `constant` — a named, immutable value or a schema-level test definition (dbt generic test). Use for dbt tests, config constants, and enum-like values that don't fit `enum_member`.
+- `export` — a symbol that is explicitly re-exported or exposed externally (dbt exposure, JS barrel re-export). Different from the `exports` EdgeKind.
 
 ### Multi-agent installer
 
